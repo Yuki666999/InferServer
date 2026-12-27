@@ -6,6 +6,10 @@
 #include <netinet/in.h>
 #include <string>
 #include <thread>
+#include <sys/epoll.h>
+#include <fcntl.h>
+#include <cerrno>
+
 
 // 把接收数据、构造 HTTP 响应、发送数据、关闭客户端连接的逻辑封装起来。
 void handle_client(int client_fd) {
@@ -113,22 +117,115 @@ if (listen(server_fd, 128) == -1) {  // 将套接字转换为监听套接字，允许操作系统接
 
 std::cout << "Server listening on port 8080\n";
 
-ThreadPool pool(4);
-while (true) {
-    // 接收客户端连接
-    int client_fd = accept(server_fd, nullptr, nullptr);
+// 创建 epoll 实例
+int epoll_fd = epoll_create1(0);
 
-    if (client_fd == -1) {
-        perror("accept");
-        continue;
+if (epoll_fd == -1) {
+    perror("epoll_create1");
+    close(server_fd);
+    return 1;
+}
+
+std::cout << "epoll created successfully\n";
+
+// 将监听套接字注册到 epoll
+epoll_event event{};
+
+event.events = EPOLLIN;  // 我们关注可读事件。对于监听套接字，可读意味着通常有新连接等待接受。
+event.data.fd = server_fd;
+
+if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD,
+              server_fd, &event) == -1) {
+    perror("epoll_ctl");
+    close(epoll_fd);
+    close(server_fd);
+    return 1;
+}
+
+std::cout << "Server registered to epoll\n";
+
+
+// 将监听套接字设置为非阻塞模式
+int flags = fcntl(server_fd, F_GETFL, 0);
+
+if (flags == -1 ||
+    fcntl(server_fd, F_SETFL, flags | O_NONBLOCK) == -1) {
+    perror("fcntl");
+    close(epoll_fd);
+    close(server_fd);
+    return 1;
+}
+
+ThreadPool pool(4);
+
+// 1. 主线程通过 epoll_wait() 等待就绪事件
+// 2. 监听套接字就绪，通过 accept() 接收新连接
+// 3. 将客户端套接字注册到 epoll
+// 4. 客户端数据可读时，将其移出 epoll
+// 5. 提交给线程池执行 handle_client()
+// 与之前最大的区别是：空闲的客户端连接不再占用工作线程。
+epoll_event events[64];
+
+while (true) {
+    int n = epoll_wait(epoll_fd, events, 64, -1);
+
+    if (n == -1) {
+        if (errno == EINTR) {
+            continue;
+        }
+        perror("epoll_wait");
+        break;
     }
 
-    std::cout << "Client connected\n";
-    pool.submit([client_fd]() {
-    handle_client(client_fd);
-});
+    for (int i = 0; i < n; ++i) {
+        int fd = events[i].data.fd;
+
+        if (fd == server_fd) {
+            // 有新的客户端连接
+            int client_fd = accept(server_fd, nullptr, nullptr);
+
+            if (client_fd == -1) {
+                if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                    perror("accept");
+                }
+                continue;
+            }
+
+            epoll_event client_event{};
+            client_event.events = EPOLLIN;
+            client_event.data.fd = client_fd;
+
+            // 将客户端加入 epoll
+            if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD,
+                          client_fd, &client_event) == -1) {
+                perror("epoll_ctl");
+                close(client_fd);
+                continue;
+            }
+
+            std::cout << "Client registered to epoll\n";
+
+        } else {
+            // 客户端发生就绪事件
+            if (epoll_ctl(epoll_fd, EPOLL_CTL_DEL,
+                          fd, nullptr) == -1) {
+                perror("epoll_ctl");
+                close(fd);
+                continue;
+            }
+
+            if (events[i].events & EPOLLIN) {
+                pool.submit([fd]() {
+                    handle_client(fd);
+                });
+            } else {
+                close(fd);
+            }
+        }
+    }
 }
-    //  释放资源
-    close(server_fd);
-    return 0;
+
+close(epoll_fd);
+close(server_fd);
+return 0;
 }
