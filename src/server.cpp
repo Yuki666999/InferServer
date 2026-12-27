@@ -1,3 +1,4 @@
+#include "http_request.hpp"
 #include "thread_pool.hpp"
 #include <iostream>
 #include <cstdio>
@@ -9,61 +10,74 @@
 #include <sys/epoll.h>
 #include <fcntl.h>
 #include <cerrno>
+#include <sstream>
+#include <string>
 
 
 // 把接收数据、构造 HTTP 响应、发送数据、关闭客户端连接的逻辑封装起来。
 void handle_client(int client_fd) {
-// 接受客户端数据
-char buffer[4096];
+    HttpRequest request;
 
-ssize_t n = recv(client_fd, buffer, sizeof(buffer) - 1, 0);
-// 参数	含义
-// client_fd	         从哪个客户端接收数据
-// buffer	             数据存放的缓冲区
-// sizeof(buffer) - 1	 最多接收的字节数
-// 0	                 使用默认接收方式
-// 返回值 n：
-// - 大于0：实际接收的字节数。
-// - 等于0：对端正常关闭了连接。
-// - 等于-1：接收失败。
+    std::string status;
+    std::string content_type = "text/plain";
+    std::string body;
 
-if (n > 0) {
-    buffer[n] = '\0';
+    if (!read_http_request(client_fd, request)) {
+        status = "400 Bad Request";
+        body = "Invalid HTTP request";
+    }
+    else if (request.method == "GET" && request.path == "/") {
+        status = "200 OK";
+        body = "Hello InferServer";
+    }
+    else if (request.method == "GET" && request.path == "/health") {
+        status = "200 OK";
+        content_type = "application/json";
+        body = "{\"status\":\"ok\"}";
+    }
+    else if (request.method == "POST" && request.path == "/infer") {
+        if (request.body.empty()) {
+            status = "400 Bad Request";
+            body = "Input cannot be empty";
+        } else {
+            status = "200 OK";
+            body = "Mock inference: " + request.body;
+        }
+    }
+    else {
+        status = "404 Not Found";
+        body = "Not Found";
+    }
 
-    std::cout << "Received " << n << " bytes\n";
-    std::cout << buffer << std::endl;
+    std::string response =
+        "HTTP/1.1 " + status + "\r\n"
+        "Content-Type: " + content_type + "\r\n"
+        "Content-Length: " + std::to_string(body.size()) + "\r\n"
+        "Connection: close\r\n"
+        "\r\n" + body;
 
-    // 构造 HTTP 响应体
-std::string body = "Hello InferServer";
+    size_t total = 0;
 
-// 构造完整 HTTP 响应
-std::string response =
-    "HTTP/1.1 200 OK\r\n"
-    "Content-Type: text/plain\r\n"
-    "Content-Length: " + std::to_string(body.size()) + "\r\n"
-    "Connection: close\r\n"
-    "\r\n" + body;
+    while (total < response.size()) {
+        ssize_t n = send(
+            client_fd,
+            response.data() + total,
+            response.size() - total,
+            MSG_NOSIGNAL
+        );
 
-// 发送 HTTP 响应
-ssize_t sent = send(
-    client_fd,
-    response.c_str(),
-    response.size(),
-    0
-);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
 
-if (sent == -1) {
-    perror("send");
-} else {
-    std::cout << "Sent " << sent << " bytes\n";
-}
+        if (n <= 0) {
+            break;
+        }
 
-} else if (n == 0) {
-    std::cout << "Client disconnected\n";
-} else {
-    perror("recv");
-}
-close(client_fd);
+        total += n;
+    }
+
+    close(client_fd);
 }
 
 
