@@ -7,6 +7,9 @@
 #include <condition_variable>
 #include <functional>
 #include <utility>
+#include <fcntl.h>
+#include <cerrno>
+
 
 class ThreadPool {
 private:
@@ -47,14 +50,20 @@ public:
     }
 
     // 向任务队列添加任务
-    void submit(std::function<void()> task) {
-        {
-            std::lock_guard<std::mutex> lock(mtx);
-            tasks.push(std::move(task));
+    bool submit(std::function<void()> task) {
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+
+        if (stopping || tasks.size() >= 128) {
+            return false;
         }
 
-        cv.notify_one();
+        tasks.push(std::move(task));
     }
+
+    cv.notify_one();
+    return true;
+}
 
     // 析构函数：回收工作线程
     ~ThreadPool() {

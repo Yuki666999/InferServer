@@ -1,3 +1,4 @@
+#include "inference_client.hpp"
 #include "http_request.hpp"
 #include "thread_pool.hpp"
 #include <iostream>
@@ -12,10 +13,15 @@
 #include <cerrno>
 #include <sstream>
 #include <string>
+#include <chrono>
+#include <mutex>
 
-
+std::mutex log_mutex;  // 日志互斥锁
 // 把接收数据、构造 HTTP 响应、发送数据、关闭客户端连接的逻辑封装起来。
 void handle_client(int client_fd) {
+
+    auto start = std::chrono::steady_clock::now();
+
     HttpRequest request;
 
     std::string status;
@@ -40,8 +46,14 @@ void handle_client(int client_fd) {
             status = "400 Bad Request";
             body = "Input cannot be empty";
         } else {
-            status = "200 OK";
-            body = "Mock inference: " + request.body;
+            content_type = "application/json";
+
+if (request_inference(request.body, body)) {
+    status = "200 OK";
+} else {
+    status = "502 Bad Gateway";
+    body = "{\"error\":\"Inference service unavailable\"}";
+}
         }
     }
     else {
@@ -78,11 +90,35 @@ void handle_client(int client_fd) {
     }
 
     close(client_fd);
+
+    //计算请求处理耗时
+    auto end = std::chrono::steady_clock::now();
+
+double elapsed = std::chrono::duration<double, std::milli>(
+    end - start
+).count();
+
+{
+    std::lock_guard<std::mutex> lock(log_mutex);
+
+    std::cout << "[HTTP] "
+              << request.method << " "
+              << request.path << " | "
+              << status << " | "
+              << elapsed << " ms"
+              << std::endl;
+}
 }
 
 
 // 监听并接受客户端连接
 int main() {
+    CurlRuntime curl_runtime;
+
+if (curl_runtime.code != CURLE_OK) {
+    std::cerr << "Failed to initialize curl\n";
+    return 1;
+}
     // 创建套接字
     int server_fd = socket(AF_INET, SOCK_STREAM, 0);// 使用ipv4 字节流 TCP
 
@@ -229,9 +265,23 @@ while (true) {
             }
 
             if (events[i].events & EPOLLIN) {
-                pool.submit([fd]() {
-                    handle_client(fd);
-                });
+                bool accepted = pool.submit([fd]() {
+    handle_client(fd);
+});
+
+if (!accepted) {
+    const char response[] =
+        "HTTP/1.1 503 Service Unavailable\r\n"
+        "Content-Length: 11\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+        "Server busy";
+
+    send(fd, response, sizeof(response) - 1,
+         MSG_NOSIGNAL | MSG_DONTWAIT);
+
+    close(fd);
+}
             } else {
                 close(fd);
             }
